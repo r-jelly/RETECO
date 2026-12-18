@@ -34,7 +34,7 @@ Submit a system and a system-description paper. One visible output per week.
 
 ## Sub-track
 
-TBD (decide in W1)
+1a, 1b and 2a, solved with one pipeline. Track details, competition rules and GPU setup (local, Simplatform-Spark) are in [AGENTS.md](AGENTS.md).
 
 ## Results (dev)
 
