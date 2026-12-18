@@ -30,6 +30,18 @@ MODELS = {
     "bge": {"hf": "BAAI/bge-large-en-v1.5", "pooling": "cls", "normalize": True,
             "query_inst": TEMPO_QUERY_INST, "doc_inst": "", "max_len_q": 512, "max_len_d": 512,
             "dtype": "float16", "source": "Tempo retrievers.py@8731487 retrieval_sbert_bge"},
+    # Tempo/RECOR run DIVER through vLLM (last-token pooling, normalized). Their embed_queries
+    # builds "Instruct: ...\nQuery:{q}", then overwrites it with the bare queries, so the
+    # published DIVER numbers use no query instruction. We copy that.
+    "diver": {"hf": "AQ-MedAI/Diver-Retriever-4B", "pooling": "last", "normalize": True,
+              "query_inst": "", "doc_inst": "Represent this text:", "max_len_q": 8192,
+              "max_len_d": 8192, "dtype": "bfloat16",
+              "source": "Tempo retrievers.py@8731487 retrieval_qwen3_ft_diver"},
+    # ReasonIR brings its own encode(): mean pooling over the text, instruction tokens left out.
+    "reasonir": {"hf": "reasonir/ReasonIR-8B", "pooling": "native", "normalize": True,
+                 "query_inst": TEMPO_QUERY_INST, "doc_inst": "", "max_len_q": 32768,
+                 "max_len_d": 32768, "dtype": "float16",
+                 "source": "Tempo retrievers.py@8731487 retrieval_reasonir"},
 }
 QUERY_ONLY = ("query_inst", "max_len_q")  # settings that never touch document vectors
 
@@ -46,6 +58,20 @@ def weights_fingerprint(hf: str) -> str | None:
     from huggingface_hub import try_to_load_from_cache
     cached = try_to_load_from_cache(hf, "config.json")
     return Path(cached).parent.name if isinstance(cached, str) else None
+
+
+def token_batches(lengths: list[int], budget: int, max_batch: int) -> list[list[int]]:
+    """Group text indices for encoding, longest first (ties keep their order): a batch
+    holds at most max_batch texts and len(batch) * its longest length <= budget. A text
+    longer than budget still gets a batch of its own."""
+    batches = []
+    for i in sorted(range(len(lengths)), key=lambda i: -lengths[i]):  # stable sort
+        b = batches[-1] if batches else None
+        if b and len(b) < max_batch and (len(b) + 1) * lengths[b[0]] <= budget:
+            b.append(i)  # b[0] is the longest text in b
+        else:
+            batches.append([i])
+    return batches
 
 
 def pool(hidden: torch.Tensor, mask: torch.Tensor, how: str) -> torch.Tensor:
@@ -65,28 +91,41 @@ class Encoder:
         from transformers import AutoModel, AutoTokenizer
         self.cfg = cfg
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.tok = AutoTokenizer.from_pretrained(cfg["hf"])
-        self.tok.padding_side = "right"  # pool() assumes right padding
-        self.model = AutoModel.from_pretrained(cfg["hf"], dtype=getattr(torch, cfg["dtype"]))
+        self.native = cfg["pooling"] == "native"  # the model brings its own encode()
+        self.model = AutoModel.from_pretrained(cfg["hf"], dtype=getattr(torch, cfg["dtype"]),
+                                               trust_remote_code=self.native)
         self.model.to(self.device).eval()
+        self.tok = self.model.tokenizer if self.native else AutoTokenizer.from_pretrained(cfg["hf"])
+        self.tok.padding_side = "right"  # pool() assumes right padding
         self.weights = weights_fingerprint(cfg["hf"])  # after loading: the hub snapshot exists
 
     @torch.inference_mode()
-    def encode(self, texts: list[str], batch_size: int, max_len: int) -> np.ndarray:
-        order = sorted(range(len(texts)), key=lambda i: -len(texts[i]))  # less padding
-        chunks = []
-        for start in tqdm(range(0, len(order), batch_size), desc="  encode", unit="batch",
-                          leave=False):
-            batch = self.tok([texts[i] for i in order[start:start + batch_size]], padding=True,
-                             truncation=True, max_length=max_len,
-                             return_tensors="pt").to(self.device)
-            emb = pool(self.model(**batch).last_hidden_state, batch["attention_mask"],
-                       self.cfg["pooling"]).float()
-            if self.cfg["normalize"]:
-                emb = torch.nn.functional.normalize(emb, dim=-1)
-            chunks.append(emb.cpu().numpy())
-        out = np.empty((len(texts), chunks[0].shape[1]), dtype=np.float32)
-        out[order] = np.concatenate(chunks)
+    def encode(self, texts: list[str], inst: str, batch_size: int, max_len: int,
+               max_tokens: int) -> np.ndarray:
+        """Embed inst + text for each text. Batches hold at most batch_size texts and
+        about max_tokens tokens (count x longest), so long texts do not run out of memory."""
+        full = [inst + t for t in texts]
+        lengths = []  # token counts only, to plan the batches
+        for s in range(0, len(full), 10000):
+            ids = self.tok(full[s:s + 10000], truncation=True, max_length=max_len)["input_ids"]
+            lengths += [len(x) for x in ids]
+        out = None
+        for b in tqdm(token_batches(lengths, max_tokens, batch_size), desc="  encode",
+                      unit="batch", leave=False):
+            if self.native:  # returns normalized float32
+                emb = self.model.encode([texts[i] for i in b], instruction=inst,
+                                        batch_size=len(b), max_length=max_len)
+            else:
+                enc = self.tok([full[i] for i in b], padding=True, truncation=True,
+                               max_length=max_len, return_tensors="pt").to(self.device)
+                emb = pool(self.model(**enc).last_hidden_state, enc["attention_mask"],
+                           self.cfg["pooling"]).float()
+                if self.cfg["normalize"]:
+                    emb = torch.nn.functional.normalize(emb, dim=-1)
+                emb = emb.cpu().numpy()
+            if out is None:
+                out = np.empty((len(texts), emb.shape[1]), dtype=np.float32)
+            out[b] = emb
         return out
 
 
@@ -106,7 +145,7 @@ def doc_embeddings(encode, cfg: dict, name: str, track: str, domain: str, doc_id
     meta = {"doc_ids": doc_ids, "corpus_sha256": _sha256(corpus_path), "cfg": doc_cfg}
     if npy.is_file() and _read_meta(meta_path) == meta:
         return np.load(npy)
-    emb = encode([cfg["doc_inst"] + t for t in texts])
+    emb = encode(texts, cfg["doc_inst"])
     base.parent.mkdir(parents=True, exist_ok=True)
     meta_path.unlink(missing_ok=True)  # the old meta must never vouch for new vectors
     _replace(npy, lambda tmp: np.save(tmp, emb))
@@ -146,15 +185,16 @@ def top_k(q: np.ndarray, d: np.ndarray, doc_ids: list[str], k: int) -> list[dict
 
 
 def run(data: Path, topics_paths: list[Path], model: str, system: str, out: Path,
-        cache: Path, depth: int = 1000, batch_size: int = 64) -> list[Path]:
+        cache: Path, depth: int = 1000, batch_size: int = 64,
+        max_tokens: int = 32768) -> list[Path]:
     cfg = MODELS[model]
     files = [load_topics(p) for p in topics_paths]
     domains = sorted({(t["track"], t["domain"]) for topics in files for t in topics})
     encoder = Encoder(cfg)
     cache_cfg = {**cfg, "weights": encoder.weights}  # retrained weights -> new doc vectors
 
-    def encode_docs(texts):
-        return encoder.encode(texts, batch_size, cfg["max_len_d"])
+    def encode_docs(texts, inst):
+        return encoder.encode(texts, inst, batch_size, cfg["max_len_d"], max_tokens)
 
     written, paths = set(), []
     for track, domain in domains:
@@ -168,7 +208,8 @@ def run(data: Path, topics_paths: list[Path], model: str, system: str, out: Path
             if not mine:
                 continue
             inst = cfg["query_inst"].format(task=domain)  # Tempo formats with task=domain
-            q = encoder.encode([inst + t["query"] for t in mine], batch_size, cfg["max_len_q"])
+            q = encoder.encode([t["query"] for t in mine], inst, batch_size, cfg["max_len_q"],
+                               max_tokens)
             found = top_k(q, d, doc_ids, depth)
             scores = {(domain, t["qid"]): f for t, f in zip(mine, found)}
             paths += write_system(out, system, mine, scores, depth, written)
@@ -184,10 +225,12 @@ def main(argv=None):
     ap.add_argument("--out", type=Path, default=Path("runs"))
     ap.add_argument("--cache", type=Path, default=Path("cache"))
     ap.add_argument("--depth", type=int, default=1000)
-    ap.add_argument("--batch-size", type=int, default=64)
+    ap.add_argument("--batch-size", type=int, default=64, help="most texts per batch")
+    ap.add_argument("--max-tokens", type=int, default=32768,
+                    help="most tokens per batch (count x longest); 64 x 512 keeps BGE as before")
     args = ap.parse_args(argv)
     paths = run(args.data, args.topics, args.model, args.system or args.model, args.out,
-                args.cache, args.depth, args.batch_size)
+                args.cache, args.depth, args.batch_size, args.max_tokens)
     print(f"wrote {len(paths)} run files under {args.out / (args.system or args.model)}")
 
 

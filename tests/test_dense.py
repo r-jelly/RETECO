@@ -44,8 +44,8 @@ class Cache(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def encode(self, texts):
-        self.calls.append(list(texts))
+    def encode(self, texts, inst):
+        self.calls.append([inst + t for t in texts])
         return np.ones((len(texts), 2), dtype=np.float32)
 
     def _emb(self, cfg=CFG, track="track1_tempo"):
@@ -83,6 +83,38 @@ class Cache(unittest.TestCase):
         Path(self.root / "cache/emb/fake/track1_tempo/law.json").write_text("{trunc")
         self._emb()
         self.assertEqual(len(self.calls), 2)
+
+
+class TokenBatches(unittest.TestCase):
+    """token_batches(lengths, budget, max_batch): which texts to encode together."""
+
+    def batches(self, lengths, budget, max_batch=64):
+        from retrievers.dense import token_batches
+        return token_batches(lengths, budget, max_batch)
+
+    def test_longest_first_and_packed_to_budget(self):
+        # by length: 1(300), 3(300), 2(20), 4(7), 0(5); two 300s fill 2 * 300 = 600 exactly
+        self.assertEqual(self.batches([5, 300, 20, 300, 7], budget=600), [[1, 3], [2, 4, 0]])
+
+    def test_every_text_once_within_budget(self):
+        lengths = [(i * 37) % 500 + 1 for i in range(100)]
+        out = self.batches(lengths, budget=1000, max_batch=8)
+        self.assertEqual(sorted(i for b in out for i in b), list(range(len(lengths))))
+        for b in out:
+            self.assertLessEqual(len(b), 8)
+            self.assertLessEqual(len(b) * max(lengths[i] for i in b), 1000)
+        flat = [lengths[i] for b in out for i in b]
+        self.assertEqual(flat, sorted(flat, reverse=True))  # longest first
+
+    def test_text_over_budget_goes_alone(self):
+        self.assertEqual(self.batches([9000, 5, 6], budget=4096), [[0], [2, 1]])
+
+    def test_max_batch_caps_short_texts(self):
+        self.assertEqual([len(b) for b in self.batches([1] * 10, budget=1000, max_batch=4)],
+                         [4, 4, 2])
+
+    def test_empty(self):
+        self.assertEqual(self.batches([], budget=100), [])
 
 
 class Registry(unittest.TestCase):
