@@ -38,7 +38,10 @@ MODELS = {
               "max_len_d": 8192, "dtype": "bfloat16",
               "source": "Tempo retrievers.py@8731487 retrieval_qwen3_ft_diver"},
     # ReasonIR brings its own encode(): mean pooling over the text, instruction tokens left out.
+    # Its model code predates transformers 5, so run it as
+    #   uv run --no-sync --with transformers==4.48.2 python -m retrievers.dense --model reasonir ...
     "reasonir": {"hf": "reasonir/ReasonIR-8B", "pooling": "native", "normalize": True,
+                 "transformers": "4.48.2",
                  "query_inst": TEMPO_QUERY_INST, "doc_inst": "", "max_len_q": 32768,
                  "max_len_d": 32768, "dtype": "float16",
                  "source": "Tempo retrievers.py@8731487 retrieval_reasonir"},
@@ -88,12 +91,19 @@ def pool(hidden: torch.Tensor, mask: torch.Tensor, how: str) -> torch.Tensor:
 
 class Encoder:
     def __init__(self, cfg: dict, device: str | None = None):
+        import transformers
         from transformers import AutoModel, AutoTokenizer
+        need = cfg.get("transformers")
+        if need and transformers.__version__ != need:
+            raise SystemExit(f"{cfg['hf']} needs transformers {need} (found "
+                             f"{transformers.__version__}): uv run --no-sync --with "
+                             f"transformers=={need} python -m retrievers.dense ...")
         self.cfg = cfg
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.native = cfg["pooling"] == "native"  # the model brings its own encode()
-        self.model = AutoModel.from_pretrained(cfg["hf"], dtype=getattr(torch, cfg["dtype"]),
-                                               trust_remote_code=self.native)
+        dtype_kw = "dtype" if int(transformers.__version__.split(".")[0]) >= 5 else "torch_dtype"
+        self.model = AutoModel.from_pretrained(cfg["hf"], trust_remote_code=self.native,
+                                               **{dtype_kw: getattr(torch, cfg["dtype"])})
         self.model.to(self.device).eval()
         self.tok = self.model.tokenizer if self.native else AutoTokenizer.from_pretrained(cfg["hf"])
         self.tok.padding_side = "right"  # pool() assumes right padding

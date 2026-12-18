@@ -124,6 +124,12 @@ class Registry(unittest.TestCase):
             self.assertIn("max_len_d", cfg, name)
             self.assertNotIn("max_len", cfg, name)
 
+    def test_pinned_transformers_fails_fast(self):
+        from retrievers.dense import Encoder
+        with self.assertRaises(SystemExit) as cm:  # before trying to load "fake"
+            Encoder({**CFG, "transformers": "0.0.1"})
+        self.assertIn("--with transformers==0.0.1", str(cm.exception))
+
     def test_weights_fingerprint_local_dir(self):
         from retrievers.dense import weights_fingerprint
         with tempfile.TemporaryDirectory() as tmp:
