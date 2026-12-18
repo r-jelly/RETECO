@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import DATA, OFFICIAL_RUNS, needs_data, needs_kit, slow
+from helpers import DATA, OFFICIAL_RUNS, needs_data, needs_kit, needs_official_runs, slow
 
 from reteco.evaluate import evaluate
 from reteco.topics import build_topics, write_topics
@@ -22,6 +22,7 @@ def _read_trec(path, depth=100):
 @slow
 @needs_data
 @needs_kit
+@needs_official_runs
 class ReproduceOfficialBM25(unittest.TestCase):
     """iota 1a train: same top-100 and same nDCG@10 as the organizers' run."""
 

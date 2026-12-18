@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import DATA, OFFICIAL_RUNS, import_kit, needs_data, needs_kit
+from helpers import DATA, OFFICIAL_RUNS, import_kit, needs_data, needs_kit, needs_official_runs
 
 from reteco.evaluate import evaluate
 from reteco.runio import run_path, write_run
@@ -98,6 +98,7 @@ class Synthetic(unittest.TestCase):
 
 @needs_data
 @needs_kit
+@needs_official_runs
 class ParityWithScoreRuns(unittest.TestCase):
     """The official BM25 train runs score identically under both scorers."""
 
